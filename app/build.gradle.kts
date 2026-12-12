@@ -7,7 +7,7 @@ plugins {
 
 val versionMajor = 1
 val versionMinor = 3
-val versionPatch = 19
+val versionPatch = 20
 val versionBuild = System.getenv("BUILD_NUMBER")?.toIntOrNull() ?: 0
 
 // versionCode is deliberately NOT derived from the version name. Android
@@ -16,7 +16,7 @@ val versionBuild = System.getenv("BUILD_NUMBER")?.toIntOrNull() ?: 0
 // Deriving it would have produced 1000000 for this release and forced everyone
 // who tested to uninstall first. Keep it a plain monotonic counter: bump it by
 // one for every build that leaves this machine, whatever the version name says.
-val versionCodeCounter = 1001033
+val versionCodeCounter = 1001034
 
 // ---- Prometheus Connect service configuration --------------------------------
 // Values are resolved in this order: environment variable -> local.properties
@@ -45,12 +45,12 @@ val pcAppToken: String = configValue("PC_APP_TOKEN", "PC_APP_TOKEN", "REPLACE_WI
 // Telegram bot username the app opens to obtain initData for the claim flow.
 val pcTgBot: String = configValue("PC_TG_BOT", "PC_TG_BOT", "REPLACE_WITH_TELEGRAM_BOT_USERNAME")
 // Host serving the Mini App callback and the App Links assetlinks.json.
-val pcCallbackHost: String = configValue("PC_CALLBACK_HOST", "PC_CALLBACK_HOST", "auth.prometheus.info.gf")
+val pcCallbackHost: String = configValue("PC_CALLBACK_HOST", "PC_CALLBACK_HOST", "auth.prometheus.bine.me")
 // Backend reached directly. Used only when the Cloud Function proxy itself is
 // broken — it cannot be the default, because on a strict whitelist tariff this
 // host does not resolve until a tunnel already exists.
 val pcFallbackBaseUrl: String =
-    configValue("PC_FALLBACK_BASE_URL", "PC_FALLBACK_BASE_URL", "https://auth.prometheus.info.gf")
+    configValue("PC_FALLBACK_BASE_URL", "PC_FALLBACK_BASE_URL", "https://auth.prometheus.bine.me")
         .removeSuffix("/")
 // Published Yandex Disk folder advertising the pre-minted call pool. Read
 // anonymously through cloud-api.yandex.net, which — unlike the minting API —

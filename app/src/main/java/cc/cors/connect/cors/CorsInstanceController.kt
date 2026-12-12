@@ -195,7 +195,7 @@ class CorsInstanceController(
      *
      * Reads the published pool over cloud-api.yandex.net — a consumer Yandex
      * host, which passes the whitelist where ours does not — and connects to the
-     * first advertised call. Returns false if there is no usable entry, leaving
+     * advertised call picked at random. Returns false if there is no usable entry, leaving
      * the caller to report the original network failure.
      *
      * The session is unclaimed here on purpose: the pool exists to get *a* tunnel
@@ -236,7 +236,14 @@ class CorsInstanceController(
         // unreachable, so this is often the only chance to learn that something
         // moved — and the whole point is not needing a new APK when it does.
         snapshot?.config?.let { applyRemoteConfig(it) }
-        val entry = snapshot?.entries?.firstOrNull() ?: return false
+        // Not simply the first entry. Every client used to take entry #1, so a
+        // single dead call in that slot (poland-3, 2026-12-09..11) took the
+        // whole pool down for everyone while the other three sat idle. Pick at
+        // random, and skip calls this device has just watched fail to carry
+        // traffic; if every entry is marked, try them anyway - they may be back.
+        val entries = snapshot?.entries.orEmpty()
+        val entry = entries.filterNot { isRecentlyDead(it.url) }.ifEmpty { entries }.randomOrNull()
+            ?: return false
 
         Log.i(TAG, "pool bootstrap: ${entry.platform} ${entry.mode} ${entry.url}")
         poolEntry = entry
@@ -637,5 +644,21 @@ class CorsInstanceController(
         private const val HEARTBEAT_FIRST_DELAY_MS = 30_000L      // 30s after claim
         private const val HEARTBEAT_INTERVAL_MS = 120_000L        // every 2 min
         private const val HEARTBEAT_WAKELOCK_TIMEOUT_MS = 20_000L // max per-beat hold
+
+        /** How long a call that failed the traffic check stays out of the pick. */
+        private const val DEAD_CALL_MEMORY_MS = 15 * 60_000L
+        private val deadCalls = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+        /** The tunnel to [url] came up but carried nothing back. */
+        fun markCallDead(url: String) {
+            deadCalls[url.trim()] = System.currentTimeMillis()
+        }
+
+        private fun isRecentlyDead(url: String): Boolean {
+            val at = deadCalls[url.trim()] ?: return false
+            if (System.currentTimeMillis() - at <= DEAD_CALL_MEMORY_MS) return true
+            deadCalls.remove(url.trim())
+            return false
+        }
     }
 }

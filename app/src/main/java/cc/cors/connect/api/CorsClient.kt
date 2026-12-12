@@ -331,9 +331,25 @@ class CorsClient(
          * routing, and a swallowed Authorization header.
          */
         fun viaTunnel(): CorsClient = CorsClient(
-            baseUrl = BuildConfig.PC_FALLBACK_BASE_URL.trimEnd('/'),
+            baseUrl = tunnelBaseUrl(),
             viaSocks = true,
         )
+
+        /**
+         * The backend as reached through the tunnel: the address the server
+         * published in the pool folder when it is a direct one, else the
+         * build's fallback. Trusting only the baked-in fallback is how the
+         * 2026-12-02 domain move broke adoption on every installed build: the
+         * pool kept announcing a host, and the tunnel client kept asking the
+         * dead one it was compiled with.
+         */
+        private fun tunnelBaseUrl(): String {
+            val published = Prefs.corsBaseUrl.trimEnd('/')
+            val direct = runCatching { URL(published) }.getOrNull()?.takeIf {
+                it.protocol == "https" && !it.host.equals(YANDEX_FUNCTIONS_HOST, ignoreCase = true)
+            }
+            return if (direct != null) published else BuildConfig.PC_FALLBACK_BASE_URL.trimEnd('/')
+        }
 
         /**
          * Credentials for the relay's SOCKS5 reach java.net through the default

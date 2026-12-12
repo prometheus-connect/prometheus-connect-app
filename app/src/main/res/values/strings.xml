@@ -375,4 +375,7 @@
     <string name="routing_import_dropped_line">\u2022 %1$s \u2014 %2$s</string>
     <string name="routing_import_reason_route_order">route order is fixed: block, then direct, then proxy</string>
     <string name="routing_import_reason_domain_strategy">domain strategy is fixed: the requested name is matched before its address</string>
+    <string name="status_verifying_tunnel">Checking that traffic gets through\u2026</string>
+    <string name="status_tunnel_dead_retrying">The call passes no traffic — reconnecting\u2026</string>
+    <string name="status_tunnel_dead">The call connected but passes no traffic. Try again in a few minutes.</string>
 </resources>

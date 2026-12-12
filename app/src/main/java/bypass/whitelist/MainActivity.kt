@@ -60,6 +60,8 @@ import cc.cors.connect.api.CorsClient
 import cc.cors.connect.api.CorsException
 import cc.cors.connect.cors.CorsInstanceController
 import cc.cors.connect.cors.TelegramAuth
+import java.io.InputStream
+import java.io.OutputStream
 import java.net.InetSocketAddress
 import java.net.Socket
 import kotlin.concurrent.thread
@@ -114,6 +116,20 @@ class MainActivity :
     @Volatile private var overlayVisible: Boolean = false
     @Volatile private var resetGeneration: Long = 0L
     private var pendingConnectConfig: CallConfig? = null
+
+    // A tunnel that reports itself up has proved only the local half: the
+    // SOCKS port is open and the call was joined. Whether anything comes back
+    // through the call is a separate question, and on 2026-12-11 the answer was
+    // "no" for every pool user - the creator had left the room two days before
+    // and the app said "Connected" regardless. So "connected" is shown only once
+    // a real request has made the round trip; a call that never passes one is
+    // reconnected automatically, a different pool call where there is one.
+    private var tunnelVerified: Boolean = false
+    private var verifyInFlight: Boolean = false
+    @Volatile private var verifyGeneration: Long = 0L
+    private var autoRetries: Int = 0
+    private var lastJoinConfig: CallConfig? = null
+    private var pendingCorsRetry: Boolean = false
     private val navColorEvaluator = ArgbEvaluator()
 
     private val vpnLauncher = registerForActivityResult(
@@ -254,6 +270,10 @@ class MainActivity :
                     mainFragment()?.onStatusTextChanged(getString(R.string.status_stopping_previous))
                     return@runOnUiThread
                 }
+                if (status == VpnStatus.TUNNEL_ACTIVE && !tunnelVerified) {
+                    onTunnelReportedUp()
+                    return@runOnUiThread
+                }
                 lastStatus = status
                 mainFragment()?.onStatusChanged(status)
                 if (status == VpnStatus.TUNNEL_ACTIVE) {
@@ -282,6 +302,7 @@ class MainActivity :
                 mainFragment()?.onStatusChanged(VpnStatus.STOPPING)
                 mainFragment()?.onStatusTextChanged(getString(R.string.status_stopping_previous))
             }
+            TunnelServiceState.isTunnelActive(this) && !tunnelVerified -> onTunnelReportedUp()
             TunnelServiceState.isTunnelActive(this) -> {
                 if (!connected || lastStatus != VpnStatus.TUNNEL_ACTIVE) {
                     connected = true
@@ -344,6 +365,8 @@ class MainActivity :
     }
 
     override fun onConnectPressed(config: CallConfig) {
+        autoRetries = 0
+        pendingCorsRetry = false
         if (resetInProgress) {
             pendingConnectConfig = config
             appendLog("Queued connect after previous session stops")
@@ -361,6 +384,8 @@ class MainActivity :
 
     override fun onDisconnectPressed() {
         pendingConnectConfig = null
+        pendingCorsRetry = false
+        autoRetries = 0
         if (resetInProgress) {
             appendLog("Stopped waiting for previous session")
             forceUnlockReset(R.string.status_reset_stopped_waiting)
@@ -386,7 +411,11 @@ class MainActivity :
 
     override fun currentStatus(): VpnStatus? = lastStatus
 
-    override fun onCorsConnectPressed() = startCorsConnect()
+    override fun onCorsConnectPressed() {
+        autoRetries = 0
+        pendingConnectConfig = null
+        startCorsConnect()
+    }
 
     /**
      * Called off the main thread once the Mini App has delivered initData.
@@ -798,6 +827,10 @@ class MainActivity :
                 mainFragment()?.onStatusChanged(VpnStatus.CALL_FAILED)
                 return@runOnUiThread
             }
+            if (status == VpnStatus.TUNNEL_ACTIVE && !tunnelVerified) {
+                onTunnelReportedUp()
+                return@runOnUiThread
+            }
             mainFragment()?.onStatusChanged(status)
             if (status == VpnStatus.TUNNEL_ACTIVE) {
                 connected = true
@@ -1016,40 +1049,157 @@ class MainActivity :
         Socket().use { socket ->
             socket.connect(InetSocketAddress(Net.LOCALHOST, Prefs.socksPort.toInt()), 5000)
             socket.soTimeout = 15000
-            val output = socket.getOutputStream()
-            val input = socket.getInputStream()
-
-            output.write(byteArrayOf(0x05, 0x01, 0x02))
-            output.flush()
-            if (input.read() != 0x05 || input.read() != 0x02) return false
-
-            val userBytes = SocksAuth.user.toByteArray(Charsets.US_ASCII)
-            val passBytes = SocksAuth.pass.toByteArray(Charsets.US_ASCII)
-            val authPacket = ByteArray(3 + userBytes.size + passBytes.size)
-            authPacket[0] = 0x01
-            authPacket[1] = userBytes.size.toByte()
-            System.arraycopy(userBytes, 0, authPacket, 2, userBytes.size)
-            authPacket[2 + userBytes.size] = passBytes.size.toByte()
-            System.arraycopy(passBytes, 0, authPacket, 3 + userBytes.size, passBytes.size)
-            output.write(authPacket)
-            output.flush()
-            if (input.read() != 0x01 || input.read() != 0x00) return false
-
-            val hostBytes = host.toByteArray(Charsets.US_ASCII)
-            val request = ByteArray(4 + 1 + hostBytes.size + 2)
-            request[0] = 0x05
-            request[1] = 0x01
-            request[2] = 0x00
-            request[3] = 0x03
-            request[4] = hostBytes.size.toByte()
-            System.arraycopy(hostBytes, 0, request, 5, hostBytes.size)
-            request[5 + hostBytes.size] = ((port shr 8) and 0xff).toByte()
-            request[6 + hostBytes.size] = (port and 0xff).toByte()
-            output.write(request)
-            output.flush()
-
-            return input.read() == 0x05 && input.read() == 0x00
+            return socks5Connect(socket.getInputStream(), socket.getOutputStream(), host, port)
         }
+    }
+
+    /**
+     * SOCKS5 greeting, username/password auth and CONNECT on an open socket to
+     * the relay. Consumes the whole reply, bound address included, so the
+     * stream is positioned at the start of the target's data on success.
+     */
+    private fun socks5Connect(input: InputStream, output: OutputStream, host: String, port: Int): Boolean {
+        output.write(byteArrayOf(0x05, 0x01, 0x02))
+        output.flush()
+        if (input.read() != 0x05 || input.read() != 0x02) return false
+
+        val userBytes = SocksAuth.user.toByteArray(Charsets.US_ASCII)
+        val passBytes = SocksAuth.pass.toByteArray(Charsets.US_ASCII)
+        val authPacket = ByteArray(3 + userBytes.size + passBytes.size)
+        authPacket[0] = 0x01
+        authPacket[1] = userBytes.size.toByte()
+        System.arraycopy(userBytes, 0, authPacket, 2, userBytes.size)
+        authPacket[2 + userBytes.size] = passBytes.size.toByte()
+        System.arraycopy(passBytes, 0, authPacket, 3 + userBytes.size, passBytes.size)
+        output.write(authPacket)
+        output.flush()
+        if (input.read() != 0x01 || input.read() != 0x00) return false
+
+        val hostBytes = host.toByteArray(Charsets.US_ASCII)
+        val request = ByteArray(4 + 1 + hostBytes.size + 2)
+        request[0] = 0x05
+        request[1] = 0x01
+        request[2] = 0x00
+        request[3] = 0x03
+        request[4] = hostBytes.size.toByte()
+        System.arraycopy(hostBytes, 0, request, 5, hostBytes.size)
+        request[5 + hostBytes.size] = ((port shr 8) and 0xff).toByte()
+        request[6 + hostBytes.size] = (port and 0xff).toByte()
+        output.write(request)
+        output.flush()
+
+        if (input.read() != 0x05 || input.read() != 0x00) return false
+        if (input.read() < 0) return false // RSV
+        val addressLength = when (input.read()) {
+            0x01 -> 4
+            0x04 -> 16
+            0x03 -> input.read().takeIf { it >= 0 } ?: return false
+            else -> return false
+        }
+        repeat(addressLength + 2) { if (input.read() < 0) return false }
+        return true
+    }
+
+    /**
+     * One plain HTTP request through the relay, the way any app would make it.
+     * True once an HTTP status line comes back: the request crossed the call to
+     * the far side and the answer crossed back. A bare SOCKS CONNECT is not
+     * enough - on 2026-12-11 CONNECT succeeded, the TLS ClientHello went out,
+     * and nothing ever returned.
+     */
+    private fun probeHttpViaSocks5(host: String, path: String): Boolean {
+        Socket().use { socket ->
+            socket.connect(InetSocketAddress(Net.LOCALHOST, Prefs.socksPort.toInt()), 3000)
+            socket.soTimeout = VERIFY_READ_TIMEOUT_MS
+            val input = socket.getInputStream()
+            val output = socket.getOutputStream()
+            if (!socks5Connect(input, output, host, 80)) return false
+            val request = "GET $path HTTP/1.1\r\nHost: $host\r\nUser-Agent: PrometheusConnect\r\nConnection: close\r\n\r\n"
+            output.write(request.toByteArray(Charsets.US_ASCII))
+            output.flush()
+            val head = ByteArray(12)
+            var read = 0
+            while (read < head.size) {
+                val n = input.read(head, read, head.size - read)
+                if (n < 0) break
+                read += n
+            }
+            return read >= 9 && String(head, 0, read, Charsets.US_ASCII).startsWith("HTTP/1.")
+        }
+    }
+
+    // ---- tunnel verification ---------------------------------------------------
+
+    private fun resetVerification() {
+        verifyGeneration++
+        verifyInFlight = false
+        tunnelVerified = false
+    }
+
+    /** The join reported the tunnel up: prove it before saying "connected". */
+    private fun onTunnelReportedUp() {
+        if (verifyInFlight || tunnelVerified || resetInProgress) return
+        verifyInFlight = true
+        val generation = ++verifyGeneration
+        connected = false
+        lastStatus = VpnStatus.CONNECTING
+        mainFragment()?.onStatusChanged(VpnStatus.CONNECTING)
+        mainFragment()?.onStatusTextChanged(getString(R.string.status_verifying_tunnel))
+        appendLog("Tunnel reports up; checking that traffic really comes back")
+        thread(name = "tunnel-verify") {
+            val deadline = System.currentTimeMillis() + VERIFY_WINDOW_MS
+            var ok = false
+            while (!ok && generation == verifyGeneration && System.currentTimeMillis() < deadline) {
+                ok = VERIFY_TARGETS.any { (host, path) ->
+                    generation == verifyGeneration &&
+                        runCatching { probeHttpViaSocks5(host, path) }.getOrDefault(false)
+                }
+                if (!ok) {
+                    try { Thread.sleep(VERIFY_PAUSE_MS) } catch (_: InterruptedException) { break }
+                }
+            }
+            runOnUiThread {
+                if (generation != verifyGeneration) return@runOnUiThread
+                verifyInFlight = false
+                if (ok) onTunnelVerified() else onTunnelDead()
+            }
+        }
+    }
+
+    private fun onTunnelVerified() {
+        tunnelVerified = true
+        autoRetries = 0
+        appendLog("Tunnel verified: a request made the round trip")
+        lastStatus = VpnStatus.TUNNEL_ACTIVE
+        connected = true
+        mainFragment()?.onStatusChanged(VpnStatus.TUNNEL_ACTIVE)
+        mainFragment()?.onConnectedChanged(true)
+    }
+
+    /**
+     * The tunnel says it is up and nothing comes back. Reconnect: a Prometheus
+     * Connect session goes through its flow again, which on a filtered network
+     * means another pool call, since this one is now marked dead; a saved call
+     * is simply rejoined, which is what cured the half-open first bind seen on
+     * 2026-12-11. After [MAX_AUTO_RETRIES] the user is told instead.
+     */
+    private fun onTunnelDead() {
+        appendLog("Tunnel reports up but no request came back through the call")
+        val corsSession = corsController != null || corsPendingOutput != null
+        val deadUrl = corsPendingOutput?.url ?: activeJoinUrl
+        if (corsSession && deadUrl.isNotBlank()) CorsInstanceController.markCallDead(deadUrl)
+        val config = lastJoinConfig
+        if (autoRetries < MAX_AUTO_RETRIES && (corsSession || config != null)) {
+            autoRetries++
+            appendLog("Reconnecting automatically ($autoRetries/$MAX_AUTO_RETRIES)")
+            if (corsSession) pendingCorsRetry = true else pendingConnectConfig = config
+            fullReset()
+            mainFragment()?.onStatusTextChanged(getString(R.string.status_tunnel_dead_retrying))
+            return
+        }
+        autoRetries = 0
+        fullReset()
+        Toast.makeText(this, R.string.status_tunnel_dead, Toast.LENGTH_LONG).show()
     }
 
     private fun dismissSubPage() {
@@ -1100,6 +1250,8 @@ class MainActivity :
             fullReset()
         }
 
+        resetVerification()
+        lastJoinConfig = config
         activeJoinUrl = url
         logWriter.reset()
         runOnUiThread { logsFragment()?.refresh() }
@@ -1146,6 +1298,7 @@ class MainActivity :
             maybeFinishReset()
             return
         }
+        resetVerification()
         connected = false
         lastStatus = null
         closeActiveHeadlessController()
@@ -1159,6 +1312,7 @@ class MainActivity :
         if (resetInProgress) return
         resetInProgress = true
         val resetId = ++resetGeneration
+        resetVerification()
         connected = false
         lastStatus = VpnStatus.STOPPING
         val controller = activeHeadlessController
@@ -1234,12 +1388,17 @@ class MainActivity :
         if (pendingConfig != null) {
             appendLog("Previous session stopped, starting new connection")
             startJoinFor(pendingConfig)
+        } else if (pendingCorsRetry) {
+            pendingCorsRetry = false
+            appendLog("Previous session stopped, retrying Prometheus Connect")
+            startCorsConnect()
         }
     }
 
     private fun forceUnlockReset(@StringRes messageRes: Int) {
         resetInProgress = false
         pendingConnectConfig = null
+        pendingCorsRetry = false
         connected = false
         activeJoinUrl = ""
         lastStatus = if (PortGuard.isPortAvailable(Prefs.socksPort)) VpnStatus.CALL_DISCONNECTED else VpnStatus.PORT_BUSY
@@ -1292,5 +1451,16 @@ class MainActivity :
         private const val GUEST_RECHECK_INTERVAL_MS = 15_000L
         private const val TAB_SETTINGS = 1
         private const val TAB_LOGS = 2
+
+        // Traffic check after the tunnel reports up. Plain HTTP on purpose: any
+        // status line proves the round trip, no TLS stack involved.
+        private val VERIFY_TARGETS = listOf(
+            "connectivitycheck.gstatic.com" to "/generate_204",
+            "ya.ru" to "/",
+        )
+        private const val VERIFY_WINDOW_MS = 30_000L
+        private const val VERIFY_PAUSE_MS = 2_000L
+        private const val VERIFY_READ_TIMEOUT_MS = 10_000
+        private const val MAX_AUTO_RETRIES = 2
     }
 }
