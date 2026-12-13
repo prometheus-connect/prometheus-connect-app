@@ -186,20 +186,25 @@ class CorsClient(
         bearer: String? = null,
         timeoutMs: Int = TIMEOUT_MS,
     ): JSONObject {
-        val base = if (fellBackToDirect) FALLBACK_BASE_URL else baseUrl
+        // Resolved per request, not baked in: the published backend can move
+        // while the process lives, and the build's own fallback is exactly
+        // what went stale on 2026-12-02 (every request after one proxy hiccup
+        // went to the dead info.gf host until the app was restarted).
+        val fallback = directBaseUrl()
+        val base = if (fellBackToDirect && isProxy(baseUrl)) fallback else baseUrl
         return try {
             execute(base, method, path, body, bearer, timeoutMs)
         } catch (e: CorsException) {
-            if (!shouldFallBack(base, e)) throw e
+            if (!shouldFallBack(base, fallback, e)) throw e
             fellBackToDirect = true
-            execute(FALLBACK_BASE_URL, method, path, body, bearer, timeoutMs)
+            execute(fallback, method, path, body, bearer, timeoutMs)
         }
     }
 
     /** Only leave the proxy for platform-level failures, never for our own errors. */
-    private fun shouldFallBack(base: String, e: CorsException): Boolean {
-        if (FALLBACK_BASE_URL.isBlank()) return false
-        if (!isProxy(base) || base == FALLBACK_BASE_URL) return false
+    private fun shouldFallBack(base: String, fallback: String, e: CorsException): Boolean {
+        if (fallback.isBlank()) return false
+        if (!isProxy(base) || base == fallback) return false
         return e.code == 0 || e.fromPlatform
     }
 
@@ -331,19 +336,19 @@ class CorsClient(
          * routing, and a swallowed Authorization header.
          */
         fun viaTunnel(): CorsClient = CorsClient(
-            baseUrl = tunnelBaseUrl(),
+            baseUrl = directBaseUrl(),
             viaSocks = true,
         )
 
         /**
-         * The backend as reached through the tunnel: the address the server
-         * published in the pool folder when it is a direct one, else the
-         * build's fallback. Trusting only the baked-in fallback is how the
-         * 2026-12-02 domain move broke adoption on every installed build: the
-         * pool kept announcing a host, and the tunnel client kept asking the
-         * dead one it was compiled with.
+         * The backend reached directly (through the tunnel, or when the proxy
+         * is broken): the address the server published in the pool folder when
+         * it is a direct one, else the build's fallback. Trusting only the
+         * baked-in fallback is how the 2026-12-02 domain move broke adoption on
+         * every installed build: the pool kept announcing a host, and the
+         * client kept asking the dead one it was compiled with.
          */
-        private fun tunnelBaseUrl(): String {
+        private fun directBaseUrl(): String {
             val published = Prefs.corsBaseUrl.trimEnd('/')
             val direct = runCatching { URL(published) }.getOrNull()?.takeIf {
                 it.protocol == "https" && !it.host.equals(YANDEX_FUNCTIONS_HOST, ignoreCase = true)
@@ -396,8 +401,6 @@ class CorsClient(
          * function's own SESSION_HEADER constant.
          */
         const val PROXY_BEARER_HEADER = "X-Prometheus-Session-Token"
-        /** Backend reached directly, used when the proxy itself is broken. */
-        private val FALLBACK_BASE_URL: String = BuildConfig.PC_FALLBACK_BASE_URL.trimEnd('/')
         /** Process-wide: once the proxy is known bad, stop paying for its timeout. */
         @Volatile private var fellBackToDirect: Boolean = false
     }

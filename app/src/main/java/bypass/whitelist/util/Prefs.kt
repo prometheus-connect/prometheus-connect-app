@@ -16,6 +16,34 @@ object Prefs {
 
     fun init(context: Context) {
         prefs = context.getSharedPreferences("app_prefs", Context.MODE_PRIVATE)
+        migrateReliableDefault()
+    }
+
+    /**
+     * 1.3.21 turns KCP on, once, for every existing install.
+     *
+     * Telemost drops VP8 frames, and without KCP's retransmission every loss
+     * kills the TCP streams riding the tunnel: pages hang mid-load and the
+     * tunnel goes quiet for good while still showing "connected" (S23,
+     * 2026-12-13: 0 of 20 requests after the first burst on every pool call
+     * tried; 60 of 60 with KCP). The old default was off, and anyone who ever
+     * pressed Save in the VP8 sheet has that off *stored*, so changing the
+     * default alone would miss exactly the people who tinkered. Runs once: a
+     * user who turns it off afterwards keeps that choice.
+     */
+    private fun migrateReliableDefault() {
+        if (prefs.getBoolean(PrefsKeys.RELIABLE_KCP_MIGRATED, false)) return
+        val stored = prefs.getString(PrefsKeys.SAVED_DESTINATIONS, null)
+        prefs.edit {
+            putBoolean(PrefsKeys.RELIABLE, true)
+            if (stored != null) {
+                val destinations = CallConfig.listFromJson(stored).map {
+                    if (it.reliable == false) it.copy(reliable = null) else it
+                }
+                putString(PrefsKeys.SAVED_DESTINATIONS, CallConfig.listToJson(destinations))
+            }
+            putBoolean(PrefsKeys.RELIABLE_KCP_MIGRATED, true)
+        }
     }
 
     var connectOnStart: Boolean
@@ -200,8 +228,9 @@ object Prefs {
         get() = prefs.getBoolean(PrefsKeys.DUAL_TRACK, false)
         set(value) = prefs.edit { putBoolean(PrefsKeys.DUAL_TRACK, value) }
 
+    /** KCP over the VP8 tunnel. On by default since 1.3.21, see [migrateReliableDefault]. */
     var reliable: Boolean
-        get() = prefs.getBoolean(PrefsKeys.RELIABLE, false)
+        get() = prefs.getBoolean(PrefsKeys.RELIABLE, true)
         set(value) = prefs.edit { putBoolean(PrefsKeys.RELIABLE, value) }
 
     var debug: Boolean

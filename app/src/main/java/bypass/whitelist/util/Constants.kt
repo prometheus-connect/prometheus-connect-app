@@ -93,6 +93,8 @@ object PrefsKeys {
     const val ROUTING_BLOCK_RULES = "routing_block_rules"
     const val SPLIT_ROUTING_FORCE = "split_routing_force"
     const val RELIABLE = "reliable"
+    /** Set once 1.3.21 has switched KCP on for an existing install; see Prefs.init. */
+    const val RELIABLE_KCP_MIGRATED = "reliable_kcp_migrated_1321"
     const val DEBUG = "debug"
     const val SAVED_DESTINATIONS = "saved_destinations"
     const val ACTIVE_DESTINATION_ID = "active_destination_id"
